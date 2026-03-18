@@ -8,21 +8,26 @@ import CommissionsReport from './pages/CommissionsReport';
 import ReferralsPage from './pages/ReferralsPage';
 import SettingsPage from './pages/SettingsPage';
 
+import ProtectedRoute from './components/ProtectedRoute';
+
 function App() {
   return (
     <BrowserRouter>
       <Routes>
         <Route element={<PublicLayout />}>
-          <Route path="/" element={<RegistrationPage />} />
+          <Route path="/" element={<LoginPage />} />
+          <Route path="/register" element={<RegistrationPage />} />
           <Route path="/login" element={<LoginPage />} />
         </Route>
         
-        <Route path="/dashboard" element={<DashboardLayout />}>
-          <Route index element={<DashboardOverview />} />
-          <Route path="commissions" element={<CommissionsReport />} />
-          <Route path="referrals" element={<ReferralsPage />} />
-          <Route path="settings" element={<SettingsPage />} />
-          <Route path="*" element={<Navigate to="/dashboard" replace />} />
+        <Route element={<ProtectedRoute />}>
+          <Route path="/dashboard" element={<DashboardLayout />}>
+            <Route index element={<DashboardOverview />} />
+            <Route path="commissions" element={<CommissionsReport />} />
+            <Route path="referrals" element={<ReferralsPage />} />
+            <Route path="settings" element={<SettingsPage />} />
+            <Route path="*" element={<Navigate to="/dashboard" replace />} />
+          </Route>
         </Route>
 
         <Route path="*" element={<Navigate to="/" replace />} />

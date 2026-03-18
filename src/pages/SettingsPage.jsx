@@ -1,7 +1,9 @@
 import { useState, useRef, useEffect } from 'react';
+import { useOutletContext } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
+import { Eye, EyeOff } from 'lucide-react';
 
-const DEFAULT_AVATAR = 'https://lh3.googleusercontent.com/aida-public/AB6AXuDyUUF0bqivx88__iw3Xn8HFFYU7MKBjiCVNLFgARiSgRGxdv2xqJlPl-jl8luj9JqWFmyC9iGFPVvSc1723TJQrHDoKW1L-nJTIhE-SCLi-LlIMoW5NfXdOKuh2SRBiBLkcd9hs17BMdMYKpnUzGmq-DGh6ug0MNxpSGV1cdu463_gKyF2M5frXTy796GqqBKOSPmqoAHLLXMeAEi2LJ1Cq3lenxdLK_ZMT5V9V3rKNELEecO45fmxx11ezzCBzSkEY1hM_6mtXTKI';
+const DEFAULT_AVATAR = '/default-avatar.png';
 
 const EMPTY_PROFILE = {
   firstName: '',
@@ -9,11 +11,22 @@ const EMPTY_PROFILE = {
   email: '',
   company: '',
   phone: '',
+  pix_key: '',
+  partner_id: ''
 };
 
-const TABS = ['Meu Perfil', 'Detalhes de Pagamento', 'Notiticações', 'Segurança'];
+const maskPhone = (value) => {
+  return value
+    .replace(/\D/g, '')
+    .replace(/(\d{2})(\d)/, '($1)$2')
+    .replace(/(\d{5})(\d)/, '$1-$2')
+    .replace(/(-\d{4})\d+?$/, '$1');
+};
+
+const TABS = ['Meu Perfil', 'Finanças & PIX', 'Notificações', 'Segurança'];
 
 export default function SettingsPage() {
+  const { refreshUser } = useOutletContext();
   const [activeTab, setActiveTab] = useState('Meu Perfil');
   const [profileData, setProfileData] = useState(EMPTY_PROFILE);
   const [savedData, setSavedData] = useState(EMPTY_PROFILE);
@@ -28,19 +41,37 @@ export default function SettingsPage() {
     const loadUser = async () => {
       const { data: { user } } = await supabase.auth.getUser();
       if (user) {
+        // Fetch extended profile data from parceiros_meres
+        const { data: profile } = await supabase
+          .from('contadores_parceiros')
+          .select('*')
+          .eq('email', user.email)
+          .single();
+
         const meta = user.user_metadata || {};
-        const fullName = (meta.full_name || '').trim();
+        const fullName = (profile?.full_name || meta.full_name || '').trim();
         const [firstName = '', ...rest] = fullName.split(' ');
         const lastName = rest.join(' ');
-        const profile = {
+        
+        const combinedProfile = {
           firstName,
           lastName,
           email: user.email || '',
           company: meta.company || meta.website || '',
           phone: meta.phone || '',
+          pix_key: profile?.pix_key || '',
+          partner_id: profile?.partner_id || `M-REF-${user.id.slice(0, 5).toUpperCase()}`
         };
-        setProfileData(profile);
-        setSavedData(profile);
+        setProfileData(combinedProfile);
+        setSavedData(combinedProfile);
+        
+        if (profile?.avatar_url) {
+          setAvatarSrc(profile.avatar_url);
+          setSavedAvatar(profile.avatar_url);
+        } else if (meta.avatar_url) {
+          setAvatarSrc(meta.avatar_url);
+          setSavedAvatar(meta.avatar_url);
+        }
       }
       setLoading(false);
     };
@@ -49,7 +80,12 @@ export default function SettingsPage() {
 
 
   const handleChange = (e) => {
-    setProfileData({ ...profileData, [e.target.name]: e.target.value });
+    const { name, value } = e.target;
+    let maskedValue = value;
+    if (name === 'phone') {
+      maskedValue = maskPhone(value);
+    }
+    setProfileData({ ...profileData, [name]: maskedValue });
   };
 
   // Photo: open file picker
@@ -79,28 +115,107 @@ export default function SettingsPage() {
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  // Save: commit changes
-  const handleSubmit = (e) => {
-    e.preventDefault();
-    setSavedData(profileData);
-    setSavedAvatar(avatarSrc);
-    setSuccessMsg('Alterações salvas com sucesso!');
-    setTimeout(() => setSuccessMsg(''), 3000);
+  // Photo: upload to Supabase Storage
+  const uploadAvatar = async (userId) => {
+    const file = fileInputRef.current?.files?.[0];
+    if (!file) return avatarSrc === DEFAULT_AVATAR ? null : avatarSrc;
+
+    const fileExt = file.name.split('.').pop();
+    const fileName = `${userId}/${Math.random()}.${fileExt}`;
+    const filePath = `${fileName}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from('avatars')
+      .upload(filePath, file, { upsert: true });
+
+    if (uploadError) throw uploadError;
+
+    const { data: { publicUrl } } = supabase.storage
+      .from('avatars')
+      .getPublicUrl(filePath);
+
+    return publicUrl;
   };
 
+  // Save: commit changes to Supabase
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setLoading(true);
+
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) throw new Error("Usuário não encontrado");
+
+      // 1. Upload Photo if changed
+      let finalAvatarUrl = avatarSrc;
+      if (fileInputRef.current?.files?.[0]) {
+        finalAvatarUrl = await uploadAvatar(user.id);
+      } else if (avatarSrc === DEFAULT_AVATAR) {
+        finalAvatarUrl = null;
+      }
+
+      // 2. Update Auth Metadata
+      const { error: authError } = await supabase.auth.updateUser({
+        data: {
+          full_name: `${profileData.firstName} ${profileData.lastName}`.trim(),
+          company: profileData.company,
+          phone: profileData.phone,
+          avatar_url: finalAvatarUrl
+        }
+      });
+      if (authError) throw authError;
+
+      // 3. Save to contadores_parceiros
+      const { error: profileError } = await supabase
+        .from('contadores_parceiros')
+        .update({
+          user_id: user.id,
+          nome: `${profileData.firstName} ${profileData.lastName}`.trim(),
+          telefone: profileData.phone,
+          pix: profileData.pix_key,
+          nome_escritorio: profileData.company,
+          updated_at: new Date().toISOString()
+        })
+        .eq('email', user.email);
+        
+      if (profileError) throw profileError;
+
+      // 4. Signal sidebar to update
+      if (refreshUser) await refreshUser();
+
+      setSavedData(profileData);
+      setSavedAvatar(finalAvatarUrl || DEFAULT_AVATAR);
+      setAvatarSrc(finalAvatarUrl || DEFAULT_AVATAR);
+      setSuccessMsg('Alterações salvas com sucesso!');
+      setTimeout(() => setSuccessMsg(''), 3000);
+    } catch (err) {
+      alert("Erro ao salvar: " + err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  if (loading && profileData.email === '') {
+    return (
+      <div className="flex items-center justify-center min-h-[400px]">
+        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div>
+      </div>
+    );
+  }
+
   return (
-    <div className="max-w-4xl mx-auto w-full space-y-8">
+    <div className="max-w-4xl mx-auto w-full space-y-8 animate-in fade-in duration-500">
       {/* Tabs */}
-      <div className="border-b border-slate-200">
+      <div className="border-b border-slate-200 dark:border-slate-700 transition-colors">
         <nav className="-mb-px flex space-x-8">
-          {['Meu Perfil', 'Detalhes de Pagamento', 'Notificações', 'Segurança'].map((tab) => (
+          {TABS.map((tab) => (
             <button
               key={tab}
               onClick={() => setActiveTab(tab)}
-              className={`whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors ${
+              className={`whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-all ${
                 activeTab === tab
-                  ? 'border-blue-700 text-blue-700'
-                  : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
+                  ? 'border-blue-700 text-blue-700 dark:text-blue-400 dark:border-blue-400'
+                  : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
               }`}
             >
               {tab}
@@ -111,7 +226,7 @@ export default function SettingsPage() {
 
       {/* Tab: Meu Perfil */}
       {activeTab === 'Meu Perfil' && (
-        <div className="bg-white shadow rounded-xl border border-slate-200 overflow-hidden">
+        <div className="bg-white dark:bg-slate-800 shadow rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden transition-colors">
           <div className="p-8">
             {/* Success Message */}
             {successMsg && (
@@ -137,12 +252,12 @@ export default function SettingsPage() {
                 onChange={handleFileSelected}
               />
               <div className="space-y-2">
-                <h3 className="text-lg font-semibold text-slate-900">Foto de Perfil</h3>
+                <h3 className="text-lg font-semibold text-slate-900 dark:text-slate-100">Foto de Perfil</h3>
                 <div className="flex gap-3">
                   <button
                     type="button"
                     onClick={handleChangePhoto}
-                    className="px-4 py-2 border border-slate-300 shadow-sm rounded-lg text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+                    className="px-4 py-2 border border-slate-300 dark:border-slate-600 shadow-sm rounded-lg text-sm font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors"
                   >
                     Mudar Foto
                   </button>
@@ -154,7 +269,7 @@ export default function SettingsPage() {
                     Remover
                   </button>
                 </div>
-                <p className="text-xs text-slate-400">JPG, PNG ou GIF. Máximo 2MB.</p>
+                <p className="text-xs text-slate-400 dark:text-slate-500">JPG, PNG ou GIF. Máximo 2MB.</p>
               </div>
             </div>
 
@@ -162,28 +277,28 @@ export default function SettingsPage() {
             <form className="space-y-6" onSubmit={handleSubmit}>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <div className="space-y-2">
-                  <label className="text-sm font-bold text-slate-700" htmlFor="firstName">Nome</label>
-                  <input className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-600 outline-none text-slate-900" id="firstName" name="firstName" type="text" value={profileData.firstName} onChange={handleChange} />
+                  <label className="text-sm font-bold text-slate-700 dark:text-slate-300" htmlFor="firstName">Primeiro Nome</label>
+                  <input className="w-full px-4 py-3 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-600 outline-none transition-all" id="firstName" name="firstName" type="text" value={profileData.firstName} onChange={handleChange} />
                 </div>
                 <div className="space-y-2">
-                  <label className="text-sm font-bold text-slate-700" htmlFor="lastName">Sobrenome</label>
-                  <input className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-600 outline-none text-slate-900" id="lastName" name="lastName" type="text" value={profileData.lastName} onChange={handleChange} />
+                  <label className="text-sm font-bold text-slate-700 dark:text-slate-300" htmlFor="lastName">Sobrenome</label>
+                  <input className="w-full px-4 py-3 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-600 outline-none transition-all" id="lastName" name="lastName" type="text" value={profileData.lastName} onChange={handleChange} />
                 </div>
                 <div className="space-y-2">
-                  <label className="text-sm font-bold text-slate-700" htmlFor="email">Endereço de E-mail</label>
-                  <input className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-600 outline-none text-slate-900" id="email" name="email" type="email" value={profileData.email} onChange={handleChange} />
+                  <label className="text-sm font-bold text-slate-700 dark:text-slate-300" htmlFor="email">E-mail</label>
+                  <input disabled className="w-full px-4 py-3 rounded-lg border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed" id="email" name="email" type="email" value={profileData.email} />
                 </div>
                 <div className="space-y-2">
-                  <label className="text-sm font-bold text-slate-700" htmlFor="phone">Número de Telefone</label>
-                  <input className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-600 outline-none text-slate-900" id="phone" name="phone" type="text" value={profileData.phone} onChange={handleChange} />
+                  <label className="text-sm font-bold text-slate-700 dark:text-slate-300" htmlFor="phone">Telefone</label>
+                  <input className="w-full px-4 py-3 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-600 outline-none transition-all" id="phone" name="phone" type="text" value={profileData.phone} onChange={handleChange} />
                 </div>
                 <div className="space-y-2 md:col-span-2">
-                  <label className="text-sm font-bold text-slate-700" htmlFor="company">Empresa / Nome do Negócio</label>
-                  <input className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-600 outline-none text-slate-900" id="company" name="company" type="text" value={profileData.company} onChange={handleChange} />
+                  <label className="text-sm font-bold text-slate-700 dark:text-slate-300" htmlFor="company">Empresa / Nome do Negócio</label>
+                  <input className="w-full px-4 py-3 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-600 outline-none transition-all" id="company" name="company" type="text" value={profileData.company} onChange={handleChange} />
                 </div>
               </div>
 
-              <div className="pt-6 border-t border-slate-100 flex justify-end gap-4">
+              <div className="pt-6 border-t border-slate-100 dark:border-slate-700 flex justify-end gap-4">
                 <button
                   type="button"
                   onClick={handleCancel}
@@ -203,33 +318,54 @@ export default function SettingsPage() {
         </div>
       )}
 
-      {/* Tab: Detalhes de Pagamento */}
-      {activeTab === 'Detalhes de Pagamento' && (
-        <div className="bg-white shadow rounded-xl border border-slate-200 p-8 space-y-6">
-          <h3 className="text-lg font-semibold text-slate-800">Detalhes de Pagamento</h3>
-          <div className="space-y-4">
-            <div className="flex items-center justify-between p-4 border border-slate-200 rounded-lg">
-              <div className="flex items-center gap-4">
-                <div className="w-10 h-7 bg-blue-600 rounded flex items-center justify-center text-white text-xs font-bold">VISA</div>
-                <div>
-                  <p className="text-sm font-semibold text-slate-800">•••• •••• •••• 4242</p>
-                  <p className="text-xs text-slate-500">Expira 12/2026</p>
+      {/* Tab: Finanças & PIX */}
+      {activeTab === 'Finanças & PIX' && (
+        <div className="bg-white dark:bg-slate-800 shadow rounded-xl border border-slate-200 dark:border-slate-700 p-8 space-y-8 transition-colors">
+          <div>
+            <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100 mb-2">Configurações Financeiras</h3>
+            <p className="text-sm text-slate-500 dark:text-slate-400">Configure como você deseja receber suas comissões.</p>
+          </div>
+          
+          <div className="space-y-6">
+             <div className="p-6 bg-slate-50 dark:bg-slate-900/50 rounded-xl border border-slate-200 dark:border-slate-700 space-y-4">
+                <div className="flex justify-between items-center text-sm">
+                   <span className="font-semibold text-slate-600 dark:text-slate-400">Seu ID de Parceiro</span>
+                   <span className="bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 px-3 py-1 rounded-md font-mono font-bold">{profileData.partner_id}</span>
                 </div>
-              </div>
-              <span className="px-2 py-1 bg-emerald-100 text-emerald-700 text-xs font-bold rounded-full">Padrão</span>
-            </div>
-            <button className="w-full py-3 border-2 border-dashed border-slate-200 text-slate-500 rounded-lg text-sm font-semibold hover:border-blue-400 hover:text-blue-600 transition-colors">
-              + Adicionar Novo Método de Pagamento
-            </button>
+                <div className="text-xs text-slate-400">Use este ID em contatos com o suporte Mères.</div>
+             </div>
+
+             <form className="space-y-4" onSubmit={handleSubmit}>
+                <div className="space-y-2">
+                  <label className="text-sm font-bold text-slate-700 dark:text-slate-300" htmlFor="pix_key">Chave PIX para Recebimento</label>
+                  <input 
+                    className="w-full px-4 py-3 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-600 outline-none transition-all" 
+                    id="pix_key" 
+                    name="pix_key" 
+                    type="text" 
+                    placeholder="CPF, E-mail, Celular ou Chave Aleatória"
+                    value={profileData.pix_key} 
+                    onChange={handleChange} 
+                  />
+                  <p className="text-[10px] text-slate-400 italic">As comissões são pagas em até 5 dias úteis após a elegibilidade.</p>
+                </div>
+                
+                <button
+                  type="submit"
+                  className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white shadow-md rounded-lg text-sm font-bold transition-transform active:scale-[0.98]"
+                >
+                  Salvar Dados Bancários
+                </button>
+             </form>
           </div>
         </div>
       )}
 
       {/* Tab: Notificações */}
       {activeTab === 'Notificações' && (
-        <div className="bg-white shadow rounded-xl border border-slate-200 p-8 space-y-6">
-          <h3 className="text-lg font-semibold text-slate-800">Preferências de Notificação</h3>
-          <div className="space-y-4">
+        <div className="bg-white dark:bg-slate-800 shadow rounded-xl border border-slate-200 dark:border-slate-700 p-8 space-y-6 transition-colors">
+          <h3 className="text-lg font-semibold text-slate-800 dark:text-slate-100">Preferências de Notificação</h3>
+          <div className="space-y-4 text-slate-800 dark:text-slate-100">
             {[
               { label: 'Nova comissão recebida', desc: 'Aviso quando uma comissão for creditada', defaultOn: true },
               { label: 'Nova indicação convertida', desc: 'Quando uma indicação sua se tornar cliente', defaultOn: true },
@@ -275,6 +411,9 @@ function NotificationToggle({ label, desc, defaultOn }) {
 function SecurityTab() {
   const [form, setForm] = useState({ current: '', next: '', confirm: '' });
   const [msg, setMsg] = useState(null);
+  const [showCurrent, setShowCurrent] = useState(false);
+  const [showNext, setShowNext] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
 
   const handleChange = (e) => setForm({ ...form, [e.target.name]: e.target.value });
 
@@ -290,6 +429,9 @@ function SecurityTab() {
     }
     setMsg({ type: 'success', text: 'Senha alterada com sucesso!' });
     setForm({ current: '', next: '', confirm: '' });
+    setShowCurrent(false);
+    setShowNext(false);
+    setShowConfirm(false);
     setTimeout(() => setMsg(null), 3000);
   };
 
@@ -304,15 +446,42 @@ function SecurityTab() {
       <form className="space-y-5" onSubmit={handleSubmit}>
         <div className="space-y-2">
           <label className="text-sm font-bold text-slate-700" htmlFor="current">Senha Atual</label>
-          <input className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-600 outline-none" id="current" name="current" type="password" placeholder="••••••••" value={form.current} onChange={handleChange} required />
+          <div className="relative">
+            <input className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-600 outline-none pr-12" id="current" name="current" type={showCurrent ? "text" : "password"} placeholder="••••••••" value={form.current} onChange={handleChange} required />
+            <button
+              type="button"
+              onClick={() => setShowCurrent(!showCurrent)}
+              className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-blue-600 transition-colors"
+            >
+              {showCurrent ? <EyeOff size={20} /> : <Eye size={20} />}
+            </button>
+          </div>
         </div>
         <div className="space-y-2">
           <label className="text-sm font-bold text-slate-700" htmlFor="next">Nova Senha</label>
-          <input className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-600 outline-none" id="next" name="next" type="password" placeholder="••••••••" value={form.next} onChange={handleChange} required />
+          <div className="relative">
+            <input className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-600 outline-none pr-12" id="next" name="next" type={showNext ? "text" : "password"} placeholder="••••••••" value={form.next} onChange={handleChange} required />
+            <button
+              type="button"
+              onClick={() => setShowNext(!showNext)}
+              className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-blue-600 transition-colors"
+            >
+              {showNext ? <EyeOff size={20} /> : <Eye size={20} />}
+            </button>
+          </div>
         </div>
         <div className="space-y-2">
           <label className="text-sm font-bold text-slate-700" htmlFor="confirm">Confirmar Nova Senha</label>
-          <input className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-600 outline-none" id="confirm" name="confirm" type="password" placeholder="••••••••" value={form.confirm} onChange={handleChange} required />
+          <div className="relative">
+            <input className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-600 outline-none pr-12" id="confirm" name="confirm" type={showConfirm ? "text" : "password"} placeholder="••••••••" value={form.confirm} onChange={handleChange} required />
+            <button
+              type="button"
+              onClick={() => setShowConfirm(!showConfirm)}
+              className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-blue-600 transition-colors"
+            >
+              {showConfirm ? <EyeOff size={20} /> : <Eye size={20} />}
+            </button>
+          </div>
         </div>
         <div className="flex justify-end pt-4 border-t border-slate-100">
           <button type="submit" className="px-6 py-2 bg-blue-600 hover:bg-blue-700 text-white shadow-sm rounded-lg text-sm font-semibold transition-colors">

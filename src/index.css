@@ -19,14 +19,24 @@
     background-size: cover;
     background-position: center;
   }
+  .dark .hero-bg {
+    background-image: radial-gradient(circle at top right, #0d1525 0%, #090b0f 100%);
+  }
   .glass-effect {
     background: rgba(255, 255, 255, 1);
     backdrop-filter: blur(10px);
+  }
+  .dark .glass-effect {
+    background: rgba(14, 16, 21, 0.8);
+    border-color: #1e2330;
   }
 
   /* Screen 2 */
   .main-background {
     background: radial-gradient(circle at center, #ffffff 0%, #f1f5f9 100%);
+  }
+  .dark .main-background {
+    background: radial-gradient(circle at center, #0e1015 0%, #090b0f 100%);
   }
 
   /* Screen 3 */
@@ -150,3 +160,15 @@
 .dark .hover\:bg-blue-100:hover    { background-color: #0f1e38 !important; }
 .dark .hover\:bg-rose-50:hover     { background-color: #1c0a0e !important; }
 .dark .hover\:bg-emerald-50:hover  { background-color: #091a14 !important; }
+
+/* Toast animation */
+@keyframes slideInDown {
+  from {
+    opacity: 0;
+    transform: translateY(-16px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
